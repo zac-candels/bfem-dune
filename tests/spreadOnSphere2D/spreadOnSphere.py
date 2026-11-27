@@ -19,10 +19,14 @@ mpi_comm = MPI.COMM_WORLD
 
 # ---------------- Parameters ----------------
 R0 = 2.5
-L_x, L_y = 4*R0, 6*R0               # 2D domain: no z direction
+L_x, L_y = 5*R0, 7*R0               # 2D domain: no z direction
 radius = R0                          # circle radius
-xc, yc = L_x/2, L_y/2 + 1.5*R0       # droplet centre
+# Solid circle centre (previously hard-coded inside the mesh function)
+cx, cy = L_x/2, L_y/2 - 0.2*R0
 
+# Droplet: bottom of the drop just touches the top of the solid circle
+xc = cx
+yc = cy + radius + R0 - 0.1
 A = 0.5
 kappa = 0.02
 interfaceThickness = np.sqrt(kappa/A)
@@ -213,7 +217,7 @@ numSteps = int(Tfinal/dt)
 
 # ---------------- Output ----------------
 WORKDIR = os.getcwd()
-outDirName = os.path.join(WORKDIR, f"spreadOnSphere_CA{theta_deg}")
+outDirName = os.path.join(WORKDIR, f"CA{theta_deg}")
 os.makedirs(outDirName, exist_ok=True)
 
 log_file = open(outDirName + "/simulation_log.txt", "w")
@@ -836,6 +840,10 @@ for n in range(numSteps):
 
         if comm.rank == 0:
             print("n = ", n, "writing to file", flush=True)
+
+            print("total mass = ", mass_n, flush=True)
+
+            print("percent change in mass is ", 100*float(mass_diff)/mass_init, flush=True)
 
         if n > 3000:
             theta_avg = 1 #computeContactAngle(phi_n, h_min, interfaceThickness, mesh)
