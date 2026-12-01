@@ -50,19 +50,29 @@ kappa = 0.02
 sigma = np.sqrt(8*A_vals/9)
 plt.figure(figsize=(8, 5))
 
-fileName = "/home/zcandels/tannersLaw/tests/tannerLaw2D/M1_A1_tauL0.1_viscRatio50/simulation_log.txt"
+fileName = "/home/zcandels/tannersLaw/tests/tannerLaw2D/M1_A2_tauL0.1_viscRatio50/simulation_log.txt"
 dataArr = np.loadtxt(fileName, skiprows = 1, usecols=(0, 1, 2, 3))
+
+fileName = "/home/zcandels/tannersLaw/tests/tannerLaw2D/M10_A2_tauL1_viscRatio50/simulation_log.txt"
+dataArr = np.loadtxt(fileName, skiprows = 1, usecols=(0, 1, 2, 3))
+
+Tstart = 40
+Tend = 120
 
 times = dataArr[:, 0]
 clPos = dataArr[:, 1]
 times = times[:] - times[0]
 clPos = clPos[:] - clPos[0]
+diff = max(times[Tstart:Tend]**(1/7)) - max(clPos)
+clPos = clPos + diff
 
 label = rf"$\sigma$ = {sigma:.2g}"
 
-plt.plot(times[120:], clPos[120:], 'o',
+
+plt.loglog(times[Tstart:Tend], clPos[Tstart:Tend], 'o',
      markersize=3,
-     label=label)
+     label="Simulation")
+plt.loglog(times[Tstart:Tend], times[Tstart:Tend]**(1/7), label="Theory")
 
 # plt.figure()
 # plt.plot(times, clPos)
@@ -78,12 +88,12 @@ K, R_fit = fit_tanners_law(times, clPos,
 print(f"Tanner prefactor K = {K:.6f}")
 
 
+# plt.loglog(times[120:], K*times[120:]**(1/7))
+# plt.plot(times[120:], K*times[120:]**(1/7), '--',
+#          label=fr'Tanner fit: $\alpha t^{{1/7}}$')
 
-plt.plot(times[120:], K*times[120:]**(1/7), '--',
-         label=fr'Tanner fit: $\alpha t^{{1/7}}$')
-
-plt.xlabel('$t^*$', size=15)
-plt.ylabel(r'$r_{cl}^*$', size=15)
+plt.xlabel('$t^*$', size=22)
+plt.ylabel(r'$r_{cl}^*$', size=22)
 plt.legend()
 plt.grid()
 plt.show()

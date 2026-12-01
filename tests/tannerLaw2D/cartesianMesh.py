@@ -22,11 +22,11 @@ import ufl
 
 R0 = 2
 initDropDiam = 2*R0
-A = 1
+A = 2
 kappa = 0.02
 interfaceThickness = np.sqrt(kappa/A)
 surfTen = np.sqrt(8*kappa*A/9)
-M_tilde = 1
+M_tilde = 5
 theta_deg = 0.15
 theta = theta_deg * np.pi / 180
 rho_init = 1.0
@@ -245,49 +245,68 @@ def evaluate_at(u, gridView, point):
 
 
 # Function to track contact line
-def trackCL(phi_n, dof_coordinates, h):
+def trackCL(phi_n, dof_coordinates, h, eps=0.0, tol=1e-8):
     """
-    Estimate the left contact-line position from nodal values of phi_n.
+    Locate the contact lines on the bottom wall by linear interpolation of phi.
 
-    Parameters
-    ----------
-    phi_n : DUNE-FemPy discrete function
-        Order parameter.
-    dof_coordinates : array-like, shape (N, 2)
-        Coordinates corresponding to phi_n.as_numpy, in the same DOF order.
-    h : float
-        Mesh length scale used for filtering.
+    The drop is phi = +1 inside, phi = -1 outside. Along the wall (y = 0) the
+    right contact line is the point where phi crosses zero going left -> right.
+    We find:
+        x_l : rightmost wall node with phi >=  eps   (inside the drop)
+        x_r : first wall node to its right with phi <= -eps   (outside the drop)
+    and linearly interpolate between them to get x* with phi(x*) = 0.
+
+    eps = 0 gives the exact zero of the piecewise-linear P1 function on the wall.
+    Larger eps (e.g. 0.5) means bracketing further from the interface; the
+    interpolation is then less accurate because phi is tanh-shaped, not linear.
+
+    Returns (left_x, right_x).
     """
     values = np.asarray(phi_n.as_numpy).reshape(-1)
     coords = np.asarray(dof_coordinates)
 
-    # Restrict to the lower part of the domain.
-    mask = coords[:, 1] < 4 * h
+    # Wall nodes only
+    on_wall = np.abs(coords[:, 1]) < tol
+    x_loc = coords[on_wall, 0]
+    p_loc = values[on_wall]
 
-    # Select approximate interface points.
-    mask &= (values > -0.2) & (values < 0.2)
+    # Gather wall nodes from all ranks
+    x_all = np.concatenate(MPI.COMM_WORLD.allgather(x_loc))
+    p_all = np.concatenate(MPI.COMM_WORLD.allgather(p_loc))
 
-    candidates = coords[mask]
-    candidate_values = values[mask]
+    # Sort by x and remove duplicates (nodes shared between partitions)
+    order = np.argsort(x_all)
+    x_all, p_all = x_all[order], p_all[order]
+    _, uniq = np.unique(np.round(x_all, 10), return_index=True)
+    x_all, p_all = x_all[uniq], p_all[uniq]
 
-    if comm.sum(float(len(candidates))) < 2:
-        raise ValueError(
-            "Not enough interface points to estimate the contact line."
-        )
+    def interp_zero(xa, pa, xb, pb):
+        # linear interpolation: phi = 0 between (xa, pa) and (xb, pb)
+        return xa + (0.0 - pa) * (xb - xa) / (pb - pa)
 
-    # Exclude points near the left contact line.
-    min_x = comm.min(candidates[:, 0].min() if len(candidates) else np.inf)
-    keep_rightCL = candidates[:, 0] > min_x + 7 * h
+    # ---- Right contact line: phi goes from +1 (drop) to -1 (outside) ----
+    inside = np.where(p_all >= eps)[0]
+    if len(inside) == 0:
+        raise ValueError("No wall node with phi >= eps; cannot locate right contact line.")
+    i_l = inside.max()
 
-    max_x = comm.max(candidates[:, 0].max() if len(candidates) else -np.inf)
-    keep_leftCL = candidates[:, 0] < max_x - 7*h
+    outside = np.where((np.arange(len(p_all)) > i_l) & (p_all <= -eps))[0]
+    if len(outside) == 0:
+        raise ValueError("No wall node with phi <= -eps to the right of the drop.")
+    i_r = outside.min()
 
-    candidates_rightCL = candidates[keep_rightCL]
-    candidates_leftCL = candidates[keep_leftCL]
+    right_x = interp_zero(x_all[i_l], p_all[i_l], x_all[i_r], p_all[i_r])
 
-    # Leftmost and rightmost remaining points (global).
-    left_x = comm.min(candidates_leftCL[:, 0].min() if len(candidates_leftCL) else np.inf)
-    right_x = comm.max(candidates_rightCL[:, 0].max() if len(candidates_rightCL) else -np.inf)
+    # ---- Left contact line: same idea, mirrored ----
+    inside = np.where(p_all >= eps)[0]
+    j_r = inside.min()
+
+    outside = np.where((np.arange(len(p_all)) < j_r) & (p_all <= -eps))[0]
+    if len(outside) == 0:
+        raise ValueError("No wall node with phi <= -eps to the left of the drop.")
+    j_l = outside.max()
+
+    left_x = interp_zero(x_all[j_l], p_all[j_l], x_all[j_r], p_all[j_r])
 
     return left_x, right_x
 
