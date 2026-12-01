@@ -42,9 +42,9 @@ xi_values = [
     (1.0, -1.0),
 ]
 
-L_x = 16
+L_x = 32
 L_y = 2
-Nx = 30
+Nx = 45
 Ny = 20
 
 xc = 2
@@ -60,7 +60,7 @@ rho_out = 1.0
 p_in = c_s**2 * rho_in
 p_out = c_s**2 * rho_out
 
-tau_1 = 1     # relaxation time in the phi = +1 phase (the drop, as phi_init = -tanh(x - xc))
+tau_1 = 2     # relaxation time in the phi = +1 phase (the drop, as phi_init = -tanh(x - xc))
 tau_2 = tau_1/50    # relaxation time in the phi = -1 phase
 
 domain = dune.grid.cartesianDomain(
@@ -97,7 +97,7 @@ numSteps = int(Tfinal/dt)
 
 # ---------------- Output ----------------
 WORKDIR = os.getcwd()
-outDirName = os.path.join(WORKDIR, f"M{M_tilde}_neumannBounceback_fixedBCs_biggerTimeStep") #f"viscRatio_{tau_1/tau_2:1g}_dt{dt:1g}_longerFiner")
+outDirName = os.path.join(WORKDIR, f"M{M_tilde}_tauL{tau_1}") #f"viscRatio_{tau_1/tau_2:1g}_dt{dt:1g}_longerFiner")
 os.makedirs(outDirName, exist_ok=True)
 
 log_file = open(outDirName + "/simulation_log.txt", "w")
@@ -599,7 +599,7 @@ inlet_pops  = [i for i in range(1, Q) if xi_values[i][0] > 0]   # (1,0), (1,1), 
 outlet_pops = [i for i in range(1, Q) if xi_values[i][0] < 0]   # (-1,0), (-1,1), (-1,-1)
 
 
-def boundary_velocity(dofs):
+def boundary_velocity(dofs, is_corner):
     """Velocity at the given DOFs from the current (pre-streaming) populations."""
     rho = np.zeros(len(dofs))
     mom = np.zeros((len(dofs), 2))
@@ -608,7 +608,9 @@ def boundary_velocity(dofs):
         rho += fi
         mom[:, 0] += xi_values[i][0] * fi
         mom[:, 1] += xi_values[i][1] * fi
-    return mom / rho[:, None]
+    u = mom / rho[:, None]
+    u[is_corner] = 0.0          # wall corners: no-slip
+    return u
 
 
 def apply_pressure_boundary_conditions(u_in, u_out):
@@ -635,32 +637,28 @@ def apply_pressure_boundary_conditions(u_in, u_out):
     
     
 def build_pressure_boundary_dofs():
-
-    # Obtain the coordinates of the current DOFs.
-    # These arrays have the same local DOF ordering as V.as_numpy.
-    x_dof = V.interpolate(
-        x[0], name="x_pressure_dof").as_numpy.copy()
-
+    x_dof = V.interpolate(x[0], name="x_pressure_dof").as_numpy.copy()
     y_dof = V.interpolate(x[1], name="y_pressure_dof").as_numpy.copy()
 
-    # Coordinate tolerance
     tol = 1e-8 * max(1.0, L_x, L_y)
 
-    # Identify inlet and outlet DOFs, excluding the corners.
-    on_inlet = np.abs(x_dof) < tol
+    on_inlet  = np.abs(x_dof) < tol
     on_outlet = np.abs(x_dof - L_x) < tol
+    on_wall   = (y_dof < tol) | (y_dof > L_y - tol)
 
-    # Exclude the top and bottom wall DOFs.
-    away_from_walls = ( (y_dof > tol) & (y_dof < L_y - tol) )
+    # Corners are now included, so that every population entering the
+    # domain through the reservoir faces is set at those nodes too.
+    inletDofs  = np.where(on_inlet)[0]
+    outletDofs = np.where(on_outlet)[0]
 
-    inletDofs = np.where(on_inlet & away_from_walls)[0]
+    inletCorner  = on_wall[inletDofs]    # True where the DOF is a corner
+    outletCorner = on_wall[outletDofs]
 
-    outletDofs = np.where(on_outlet & away_from_walls)[0]
-
-    return inletDofs, outletDofs
+    return inletDofs, outletDofs, inletCorner, outletCorner
 
 
-inletDofs, outletDofs = build_pressure_boundary_dofs()
+inletDofs, outletDofs, inletCorner, outletCorner = build_pressure_boundary_dofs()
+
 
 def build_solvers():
 
@@ -686,7 +684,7 @@ bottomDoFs, topDoFs = wall_dofs()
 
 def adapt_mesh():
     global f_star_arrays, f_n_arrays, mass_diag_local
-    global bouncebackDofs, inletDofs, outletDofs
+    global bouncebackDofs, inletDofs, outletDofs, inletCorner, outletCorner
     marker = dune.fem.GridMarker(1 - phi_n**2, refineTolerance=0.6,
                                  coarsenTolerance=0.2, minLevel=0, maxLevel=3)
     dune.fem.gridAdapt(marker, f_n + f_star + rhsVecCollision + rhsVecStreaming
@@ -694,7 +692,7 @@ def adapt_mesh():
     f_star_arrays = [f.as_numpy for f in f_star]
     f_n_arrays    = [f.as_numpy for f in f_n]
     mass_diag_local = build_solvers()
-    inletDofs, outletDofs = build_pressure_boundary_dofs()
+    inletDofs, outletDofs, inletCorner, outletCorner = build_pressure_boundary_dofs()
     bouncebackDofs = build_bounceback_dofs(mesh, V, xi_values, Q)
 
 for _ in range(8):                       # before the time loop
@@ -711,8 +709,8 @@ if comm.rank == 0:
 
 for n in range(numSteps):
     
-    u_in  = boundary_velocity(inletDofs)
-    u_out = boundary_velocity(outletDofs)
+    u_in  = boundary_velocity(inletDofs,  inletCorner)
+    u_out = boundary_velocity(outletDofs, outletCorner)
 
     phi_form_op(zeroFn, rhs_AC_fn)
 
@@ -764,8 +762,8 @@ for n in range(numSteps):
 
         marker = dune.fem.GridMarker(
             1 - phi_n**2,
-            refineTolerance=0.6,
-            coarsenTolerance=0.2,
+            refineTolerance=0.2,
+            coarsenTolerance=0.1,
             minLevel=0,
             maxLevel=3)
 
@@ -789,7 +787,7 @@ for n in range(numSteps):
         # Rebuild periodic matrix / lumped mass
         mass_diag_local = build_solvers()
         
-        inletDofs, outletDofs = build_pressure_boundary_dofs()
+        inletDofs, outletDofs, inletCorner, outletCorner = build_pressure_boundary_dofs()
 
 
     if n % 2000 == 0:
