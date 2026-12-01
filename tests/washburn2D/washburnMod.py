@@ -88,7 +88,7 @@ h_min = comm.min(h_min)
 h_min = h_min*(1/2**3)
 
 Tfinal = 3500
-dt_mult_fac = 0.001
+dt_mult_fac = 0.01
 dt = dt_mult_fac*h_min
 dt_c = dune.ufl.Constant(dt, name="dt")
 beta_mass_diff = 0.01*dt_c
@@ -97,7 +97,7 @@ numSteps = int(Tfinal/dt)
 
 # ---------------- Output ----------------
 WORKDIR = os.getcwd()
-outDirName = os.path.join(WORKDIR, f"M{M_tilde}_neumannBounceback") #f"viscRatio_{tau_1/tau_2:1g}_dt{dt:1g}_longerFiner")
+outDirName = os.path.join(WORKDIR, f"M{M_tilde}_neumannBounceback_fixedBCs_biggerTimeStep") #f"viscRatio_{tau_1/tau_2:1g}_dt{dt:1g}_longerFiner")
 os.makedirs(outDirName, exist_ok=True)
 
 log_file = open(outDirName + "/simulation_log.txt", "w")
@@ -516,6 +516,10 @@ opp_idx = {i: xi_values.index((-xi_values[i][0], -xi_values[i][1]))
            for i in range(Q)}
 
 for idx in range(Q):
+    xi_dot_n = ufl.inner(xi[idx], n_f)
+    inflow = ufl.min_value(xi_dot_n, 0.0)
+    
+    f_bc = f_star[opp_idx[idx]]
 
     bilinFormsStream.append(f_trial * v * ufl.dx)
     bilinFormsColl.append(f_trial*v*ufl.dx)
