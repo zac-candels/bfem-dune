@@ -21,11 +21,12 @@ from mpi4py import MPI
 
 R0 = 2
 initDropDiam = 2*R0
-A = 0.5
+A = 1
 kappa = 0.02
 interfaceThickness = np.sqrt(kappa/A)
-M_tilde = 10
-theta_deg = 70
+surfTen = np.sqrt(8*kappa*A/9)
+M_tilde = 1
+theta_deg = 60
 theta = theta_deg * np.pi / 180
 
 Q = 9
@@ -45,7 +46,9 @@ xi_values = [
 L_x = 16
 L_y = 2
 Nx = 35
-Ny = 8
+Ny = 20
+
+area = L_x*L_y
 
 xc = 2
 
@@ -60,8 +63,8 @@ rho_out = 1.0
 p_in = c_s**2 * rho_in
 p_out = c_s**2 * rho_out
 
-tau_1 = 1     # relaxation time in the phi = +1 phase (the drop, as phi_init = -tanh(x - xc))
-tau_2 = 0.05    # relaxation time in the phi = -1 phase
+tau_1 = 0.5    # relaxation time in the phi = +1 phase (the drop, as phi_init = -tanh(x - xc))
+tau_2 = tau_1/50    # relaxation time in the phi = -1 phase
 
 domain = dune.grid.cartesianDomain(
     [0.0, 0.0],
@@ -87,17 +90,19 @@ for element in mesh.elements:
 h_min = comm.min(h_min)
 h_min = h_min*(1/2**3)
 
-Tfinal = 1500
+Tfinal = 3500
 dt_mult_fac = 0.01
 dt = dt_mult_fac*h_min
 dt_c = dune.ufl.Constant(dt, name="dt")
 beta_mass_diff = 0.01*dt_c
 numSteps = int(Tfinal/dt)
 
+print("dt = ", dt)
+
 
 # ---------------- Output ----------------
 WORKDIR = os.getcwd()
-outDirName = os.path.join(WORKDIR, f"viscRatio_{tau_1/tau_2:1g}_dt{dt:1g}")
+outDirName = os.path.join(WORKDIR, "printDt")#f"surfTen{surfTen:1g}_M{M_tilde}_tauL{tau_1}_viscRatio{tau_1/tau_2}")
 os.makedirs(outDirName, exist_ok=True)
 
 log_file = open(outDirName + "/simulation_log.txt", "w")
@@ -121,6 +126,8 @@ if comm.rank == 0:
 V = dune.fem.space.lagrange(mesh, order=1)
 
 x = ufl.SpatialCoordinate(V)
+
+n_f = ufl.FacetNormal(V) 
 
 if comm.rank == 0:
     print("\nSTEP 9: Finite-element space created successfully", flush=True)
@@ -268,9 +275,10 @@ phi_n = V.interpolate(phiInitExpr, name="phi_n")
 mass_init = dune.fem.integrate((phi_n + 1) / 2)
 mass_diff = dune.ufl.Constant(1e-9)
 
+
 tau =(1 + phi_n)*tau_1/2 + (1 - phi_n)*tau_2/2
 
-forceDensity = -phi_n * ufl.grad(mu_n)
+forceDensity = mu_n * ufl.grad(phi_n)
 
 t = dune.ufl.Constant(0.0)
 
@@ -361,56 +369,52 @@ def evaluate_at(u, gridView, point):
     raise ValueError(f"Point {point} is outside the grid")
 
 
-# Function to track contact line
-def trackCL(phi_n, dof_coordinates, h):
+def trackMeniscus(phi_n, dof_coordinates, L_y=L_y, tol=1e-8):
     """
-    Estimate the left and right contact-line positions (in x) from
-    nodal values of phi_n.
+    MPI-safe meniscus tracker. MUST be called on every rank, because it
+    contains collective operations.
 
-    Parameters
-    ----------
-    phi_n : DUNE-FemPy discrete function
-        Order parameter.
-    dof_coordinates : array-like, shape (N, 2)
-        Coordinates corresponding to phi_n.as_numpy, in the same DOF order.
-    h : float
-        Mesh length scale used for filtering.
+    Returns (x_apex, x_wall, depth), identical on all ranks:
+      x_apex : phi = 0 crossing on the centreline y = L_y/2
+      x_wall : mean phi = 0 crossing on the walls y = 0 and y = L_y
+      depth  : x_wall - x_apex
     """
+    mpi_comm = MPI.COMM_WORLD
+
     values = np.asarray(phi_n.as_numpy).reshape(-1)
     coords = np.asarray(dof_coordinates)
+    xs_all, ys_all = coords[:, 0], coords[:, 1]
 
-    # Restrict to the lower part of the domain.
-    mask = coords[:, 1] < 4 * h
+    def front_on_line(y_target):
+        # Local nodes on this line, then collect them from every rank
+        sel = np.abs(ys_all - y_target) < tol
+        local = np.column_stack([xs_all[sel], values[sel]])
+        gathered = mpi_comm.allgather(local)
+        pts = np.concatenate(gathered, axis=0)
 
-    # Select approximate interface points.
-    mask &= (values > -0.2) & (values < 0.2)
+        # Sort by x and drop duplicates (shared/ghost DOFs appear on
+        # several ranks)
+        pts = pts[np.argsort(pts[:, 0])]
+        keep = np.concatenate([[True], np.diff(pts[:, 0]) > tol])
+        xs, ph = pts[keep, 0], pts[keep, 1]
 
-    candidates = coords[mask]
-    candidate_values = values[mask]
+        # First + -> - crossing from the inlet side
+        crossings = np.where((ph[:-1] > 0) & (ph[1:] <= 0))[0]
+        if len(crossings) == 0:
+            return None
+        i = crossings[0]
+        frac = ph[i] / (ph[i] - ph[i + 1])
+        return xs[i] + frac * (xs[i + 1] - xs[i])
 
-    if len(candidates) < 2:
-        raise ValueError(
-            "Not enough interface points to estimate the contact line."
-        )
+    x_apex = front_on_line(0.5 * L_y)
+    x_bot = front_on_line(0.0)
+    x_top = front_on_line(L_y)
 
-    # Exclude points near the opposite contact line.
-    min_x = candidates[:, 0].min()
-    keep_rightCL = candidates[:, 0] > min_x + 7 * h
+    if x_apex is None or x_bot is None or x_top is None:
+        raise ValueError("No interface found on one of the tracking lines.")
 
-    max_x = candidates[:, 0].max()
-    keep_leftCL = candidates[:, 0] < max_x - 7*h
-
-    candidates_rightCL = candidates[keep_rightCL]
-    candidates_leftCL = candidates[keep_leftCL]
-
-    # Leftmost and rightmost remaining points.
-    left_idx = np.argmin(candidates_leftCL[:, 0])
-    right_idx = np.argmax(candidates_rightCL[:, 0])
-
-    left_x = candidates_leftCL[left_idx, 0]
-    right_x = candidates_rightCL[right_idx, 0]
-
-    return left_x, right_x
+    x_wall = 0.5 * (x_bot + x_top)
+    return x_apex
 
 
 # Function to compute contact angle
@@ -496,16 +500,27 @@ if comm.rank == 0:
     print("about to start making AC forms \n\n", flush=True)
 
 lin_form_AC =  - dt*v*ufl.dot(velocity_n, ufl.grad(phi_n))*ufl.dx\
-    - dt*M_tilde*v*mu_n*ufl.dx - 0.5*dt**2 * ufl.dot(velocity_n, ufl.grad(v)) * ufl.dot(velocity_n, ufl.grad(phi_n)) *ufl.dx
+    - dt*M_tilde*v*mu_n*ufl.dx\
+        - 0.5*dt**2 * ufl.dot(velocity_n, ufl.grad(v)) * ufl.dot(velocity_n, ufl.grad(phi_n)) *ufl.dx
 
 # Wetting acts on the wall only
 wall_ind = ufl.conditional(ufl.And(x[0] > 1e-6, x[0] < L_x - 1e-6), 1.0, 0.0)
 
+lam  = dune.ufl.Constant(0.0, name="lam")      # multiplier, updated each step
+
+c_wet = kappa/(np.sqrt(2)*interfaceThickness)*np.cos(theta)
+
 lin_form_mu = A*phi_n*(phi_n**2 - 1)*v*ufl.dx \
     + kappa*ufl.dot(ufl.grad(phi_n), ufl.grad(v))*ufl.dx \
-    + wall_ind*kappa/(np.sqrt(2)*interfaceThickness)*np.cos(theta) \
-      *(phi_n**2 - 1)*v*ufl.ds
-
+    + wall_ind*c_wet*(phi_n**2 - 1)*v*ufl.ds \
+    - lam*v*ufl.dx
+    
+    # operator for the wall integral (same wall_ind as in the form above)
+wall_form = wall_ind*c_wet*(phi_n**2 - 1)*v*ufl.ds
+wallOp  = dune.fem.operator.galerkin(wall_form - f_trial*v*ufl.dx)
+wallVec = V.zero.copy()
+      
+      
 wall_len  = dune.fem.assemble(f_trial*v*wall_ind*ufl.ds).as_numpy.sum()
 total_len = dune.fem.assemble(f_trial*v*ufl.ds).as_numpy.sum()
 
@@ -517,6 +532,10 @@ opp_idx = {i: xi_values.index((-xi_values[i][0], -xi_values[i][1]))
            for i in range(Q)}
 
 for idx in range(Q):
+    xi_dot_n = ufl.inner(xi[idx], n_f)
+    inflow = ufl.min_value(xi_dot_n, 0.0)
+    
+    f_bc = f_star[opp_idx[idx]]
 
     bilinFormsStream.append(f_trial * v * ufl.dx)
     bilinFormsColl.append(f_trial*v*ufl.dx)
@@ -531,6 +550,18 @@ for idx in range(Q):
         + dt*v*body_Force(velStar_n, idx, forceDensity)*ufl.dx\
         + double_dot_product_term\
         + dot_product_force_term
+
+    if idx != 0:
+        xi_dot_n = ufl.inner(xi[idx], n_f)
+        inflow   = ufl.min_value(xi_dot_n, 0.0)
+        f_bc     = f_star[opp_idx[idx]]
+
+    # Exclude pressure inlet and outlet (x = 0 and x = L_x)
+    wall_ind = ufl.conditional(ufl.And(x[0] > 1e-6, x[0] < L_x - 1e-6),
+                               1.0, 0.0)
+
+    lin_form_idx += (-dt * v * inflow * (f_bc - f_star[idx])* wall_ind * ufl.ds)
+            
 
     f_eq_idx = f_equil(
         idx,
@@ -579,111 +610,74 @@ for idx in range(Q):
     f_star_arrays.append(f_star[idx].as_numpy)
     
     
-def apply_pressure_boundary_conditions():
+# Populations that point INTO the domain at each reservoir (unknown after streaming)
+inlet_pops  = [i for i in range(1, Q) if xi_values[i][0] > 0]   # (1,0), (1,1), (1,-1)
+outlet_pops = [i for i in range(1, Q) if xi_values[i][0] < 0]   # (-1,0), (-1,1), (-1,-1)
 
-    # Current density at the inlet
-    rho_boundary = np.zeros(len(inletDofs))
 
+def boundary_velocity(dofs, is_corner):
+    """Velocity at the given DOFs from the current (pre-streaming) populations."""
+    rho = np.zeros(len(dofs))
+    mom = np.zeros((len(dofs), 2))
     for i in range(Q):
-        rho_boundary += f_n_arrays[i][inletDofs]
+        fi = f_n_arrays[i][dofs]
+        rho += fi
+        mom[:, 0] += xi_values[i][0] * fi
+        mom[:, 1] += xi_values[i][1] * fi
+    u = mom / rho[:, None]
+    u[is_corner] = 0.0          # wall corners: no-slip
+    return u
 
-    # Correct the density without changing momentum
-    delta_rho = rho_in - rho_boundary
 
-    for i in range(Q):
-        f_n_arrays[i][inletDofs] += w[i] * delta_rho
+def apply_pressure_boundary_conditions(u_in, u_out):
+    """
+    Anti-bounce-back pressure condition:
+      f_ibar(x_b, t+dt) = -f_i*(x_b, t)
+                          + 2 w_i rho_w [1 + (c_i.u_w)^2/(2 c_s^4) - u_w^2/(2 c_s^2)]
+    where i is the outgoing direction and ibar = opp_idx[i] the incoming one.
+    The weights and the (c.u)^2 term are the same for i and ibar.
+    """
+    for dofs, pops, rho_w, u_w in (
+            (inletDofs,  inlet_pops,  rho_in,  u_in),
+            (outletDofs, outlet_pops, rho_out, u_out)):
 
+        usq = u_w[:, 0]**2 + u_w[:, 1]**2
 
-    # Current density at the outlet
-    rho_boundary = np.zeros(len(outletDofs))
+        for idx in pops:
+            cx, cy = xi_values[idx]
+            cu = cx * u_w[:, 0] + cy * u_w[:, 1]
 
-    for i in range(Q):
-        rho_boundary += f_n_arrays[i][outletDofs]
-
-    # Correct the density without changing momentum
-    delta_rho = rho_out - rho_boundary
-
-    for i in range(Q):
-        f_n_arrays[i][outletDofs] += w[i] * delta_rho
+            f_n_arrays[idx][dofs] = (
+                -f_star_arrays[opp_idx[idx]][dofs]
+                + 2 * w[idx] * rho_w * (1 + 4.5 * cu**2 - 1.5 * usq))
     
     
 def build_pressure_boundary_dofs():
-
-    # Obtain the coordinates of the current DOFs.
-    # These arrays have the same local DOF ordering as V.as_numpy.
-    x_dof = V.interpolate(
-        x[0], name="x_pressure_dof").as_numpy.copy()
-
+    x_dof = V.interpolate(x[0], name="x_pressure_dof").as_numpy.copy()
     y_dof = V.interpolate(x[1], name="y_pressure_dof").as_numpy.copy()
 
-    # Coordinate tolerance
     tol = 1e-8 * max(1.0, L_x, L_y)
 
-    # Identify inlet and outlet DOFs, excluding the corners.
-    on_inlet = np.abs(x_dof) < tol
+    on_inlet  = np.abs(x_dof) < tol
     on_outlet = np.abs(x_dof - L_x) < tol
+    on_wall   = (y_dof < tol) | (y_dof > L_y - tol)
 
-    # Exclude the top and bottom wall DOFs.
-    away_from_walls = ( (y_dof > tol) & (y_dof < L_y - tol) )
+    # Corners are now included, so that every population entering the
+    # domain through the reservoir faces is set at those nodes too.
+    inletDofs  = np.where(on_inlet)[0]
+    outletDofs = np.where(on_outlet)[0]
 
-    inletDofs = np.where(on_inlet & away_from_walls)[0]
+    inletCorner  = on_wall[inletDofs]    # True where the DOF is a corner
+    outletCorner = on_wall[outletDofs]
 
-    outletDofs = np.where(on_outlet & away_from_walls)[0]
-
-    return inletDofs, outletDofs
+    return inletDofs, outletDofs, inletCorner, outletCorner
 
 
-inletDofs, outletDofs = build_pressure_boundary_dofs()
+inletDofs, outletDofs, inletCorner, outletCorner = build_pressure_boundary_dofs()
+
 
 def build_solvers():
 
-    # 1. Local DOF coordinates
-    x_local = V.interpolate(x[0], name="x_dof").as_numpy.copy()
-    y_local = V.interpolate(x[1], name="y_dof").as_numpy.copy()
-
-    N_local = len(x_local)
-
-    # 2. Gather coordinates across MPI ranks
-    x_full = np.concatenate(
-        MPI.COMM_WORLD.allgather(x_local)
-    )
-    y_full = np.concatenate(
-        MPI.COMM_WORLD.allgather(y_local)
-    )
-
-    N_global = len(x_full)
-
-    # 3. Identify coincident DOFs shared between MPI ranks.
-    #    Do NOT identify x=0 with x=L_x.
-    keys = np.column_stack((
-        np.round(x_full, 10),
-        np.round(y_full, 10)
-    ))
-
-    unique_keys, inverse = np.unique(
-        keys, axis=0, return_inverse=True
-    )
-
-    nGlobal = len(unique_keys)
-
-    # 4. Global projection matrix
-    P_global = scipy.sparse.coo_matrix(
-        (
-            np.ones(N_global),
-            (np.arange(N_global), inverse)
-        ),
-        shape=(N_global, nGlobal)
-    ).tocsr()
-
-    # 5. Local rows of projection matrix
-    local_sizes = MPI.COMM_WORLD.allgather(N_local)
-
-    start_idx = sum(local_sizes[:comm.rank])
-    end_idx = start_idx + N_local
-
-    P_local = P_global[start_idx:end_idx, :]
-
-    # 6. Lumped mass matrix
     lumpOp = dune.fem.operator.galerkin(
         1.0 * v * ufl.dx - f_trial * v * ufl.dx
     )
@@ -693,38 +687,28 @@ def build_solvers():
 
     mass_diag_local = lumpVec.as_numpy.copy()
 
-    mass_diag_full = np.concatenate(
-        MPI.COMM_WORLD.allgather(mass_diag_local)
-    )
+    return mass_diag_local
 
-    mass_diag_global = np.asarray(
-        P_global.T @ mass_diag_full
-    ).ravel()
-
-    if np.any(mass_diag_global <= 0):
-        raise ValueError(
-            "Non-periodic lumped mass contains non-positive entries"
-        )
-
-    return P_local, mass_diag_local, mass_diag_global
+mass_diag_local = build_solvers()
 
 
-P, mass_diag, mass_diag_global = build_solvers()
+mass_diag_local = build_solvers()
 
 bottomDoFs, topDoFs = wall_dofs()
 
 #%% Refine mesh once before time-stepping commences
 
 def adapt_mesh():
-    global f_star_arrays, f_n_arrays, P, mass_diag, mass_diag_global, bouncebackDofs
+    global f_star_arrays, f_n_arrays, mass_diag_local
+    global bouncebackDofs, inletDofs, outletDofs, inletCorner, outletCorner
     marker = dune.fem.GridMarker(1 - phi_n**2, refineTolerance=0.6,
                                  coarsenTolerance=0.2, minLevel=0, maxLevel=3)
     dune.fem.gridAdapt(marker, f_n + f_star + rhsVecCollision + rhsVecStreaming
                        + [phi_n, mu_n, zeroFn, rhs_AC_fn, rhs_Mu_fn])
     f_star_arrays = [f.as_numpy for f in f_star]
     f_n_arrays    = [f.as_numpy for f in f_n]
-    P, mass_diag, mass_diag_global = build_solvers()
-    inletDofs, outletDofs = build_pressure_boundary_dofs()
+    mass_diag_local = build_solvers()
+    inletDofs, outletDofs, inletCorner, outletCorner = build_pressure_boundary_dofs()
     bouncebackDofs = build_bounceback_dofs(mesh, V, xi_values, Q)
 
 for _ in range(8):                       # before the time loop
@@ -738,68 +722,84 @@ mass_init = dune.fem.integrate((phi_n + 1)/2)
 
 if comm.rank == 0:
     print("about to start time-stepping\n\n")
+    
+n_relax = 10000
+dt_c.value = 1000*dt                      # temporary, AC only
+for _ in range(n_relax):
+    phi_form_op(zeroFn, rhs_AC_fn)
+    phi_n.as_numpy[:] += rhs_AC_fn.as_numpy / mass_diag_local
+    wallOp(zeroFn, wallVec)
+    lam.value = (dune.fem.integrate(A*phi_n*(phi_n**2-1)) + comm.sum(wallVec.as_numpy.sum()))/area
+    mu_form_op(zeroFn, rhs_Mu_fn)
+    mu_n.as_numpy[:] = rhs_Mu_fn.as_numpy / mass_diag_local
+dt_c.value = dt
 
 for n in range(numSteps):
+    
+    u_in  = boundary_velocity(inletDofs,  inletCorner)
+    u_out = boundary_velocity(outletDofs, outletCorner)
 
     phi_form_op(zeroFn, rhs_AC_fn)
-    mu_form_op(zeroFn, rhs_Mu_fn)
 
     # Do collision
     for idx in range(Q):
         collisionOps[idx](zeroFn, rhsVecCollision[idx])
+        b_local = rhsVecCollision[idx].as_numpy
 
-        # Full DUNE RHS
-        b_full = rhsVecCollision[idx].as_numpy
-
-        # Reduce RHS to periodic space
-        b_periodic = comm.sum(P.T @ b_full)
-
-        # Solve periodic system
-        f_star_periodic = b_periodic / mass_diag_global
-
-        # Expand back to full DUNE space
-        f_star_arrays[idx][:] = P @ f_star_periodic + f_n_arrays[idx][:]
+        f_star_local = b_local / mass_diag_local
+        
+        f_star_arrays[idx][:] = f_star_local + f_n_arrays[idx][:]
 
     # Stream all populations
     for idx in range(Q):
         streamingOps[idx](zeroFn, rhsVecStreaming[idx])
+        b_local = rhsVecStreaming[idx].as_numpy
 
-        b_full = rhsVecStreaming[idx].as_numpy
-        b_periodic = comm.sum( P.T @ b_full )
-        f_n_periodic = b_periodic / mass_diag_global
-
-        f_n_arrays[idx][:] = P @ f_n_periodic + f_star_arrays[idx][:]
+        f_n_local = b_local / mass_diag_local
         
-    apply_pressure_boundary_conditions()
-
-    # Bounce-back
-    for idx in range(1, Q):
-        dofs = bouncebackDofs[idx]
-        f_n_arrays[idx][dofs] = (
-            f_star_arrays[opp_idx[idx]][dofs])
+        f_n_arrays[idx][:] = f_n_local + f_star_arrays[idx][:]
+    
+    apply_pressure_boundary_conditions(u_in, u_out)
+            
 
     # Phase field and chemical potential
-    b_phi_full = rhs_AC_fn.as_numpy
-    b_phi_periodic = comm.sum( P.T @ b_phi_full )
-    phi_periodic = b_phi_periodic / mass_diag_global
-    phi_nP1.as_numpy[:] = ( P @ phi_periodic) + phi_n.as_numpy[:]
+    b_phi_local = rhs_AC_fn.as_numpy
 
-    b_mu_full = rhs_Mu_fn.as_numpy
-    b_mu_periodic = comm.sum( P.T @ b_mu_full )
-    mu_periodic = b_mu_periodic / mass_diag_global
-    mu_n.as_numpy[:] = (P @ mu_periodic)
-
+    phi_local = b_phi_local / mass_diag_local
+    
+    phi_nP1.as_numpy[:] = phi_local + phi_n.as_numpy[:]
+    
     phi_n.assign(phi_nP1)
+    
+    vol_int  = dune.fem.integrate(A*phi_n*(phi_n**2 - 1))
 
+    wallOp(zeroFn, wallVec)
+    wall_int = comm.sum(wallVec.as_numpy.sum())
+    
+    lam.value = (vol_int + wall_int)/area
+    
+    mu_form_op(zeroFn, rhs_Mu_fn)
+
+    b_mu_local = rhs_Mu_fn.as_numpy
+
+    mu_local = b_mu_local / mass_diag_local
+    
+    mu_n.as_numpy[:] = mu_local
+    
+    mu_form_op(zeroFn, rhs_Mu_fn)
+    
+    
     mass_n = dune.fem.integrate((phi_n + 1) / 2)
+    
+    #print("mass_n = ", mass_n)
     mass_diff.assign( mass_n - mass_init )
 
     if n % 200 == 0:
 
         marker = dune.fem.GridMarker(
             1 - phi_n**2,
-            refineTolerance=0.6,
-            coarsenTolerance=0.2,
+            refineTolerance=0.2,
+            coarsenTolerance=0.1,
             minLevel=0,
             maxLevel=3)
 
@@ -821,16 +821,17 @@ for n in range(numSteps):
             f_n[idx].as_numpy for idx in range(Q)]
 
         # Rebuild periodic matrix / lumped mass
-        P, mass_diag, mass_diag_global = build_solvers()
+        mass_diag_local = build_solvers()
         
-        inletDofs, outletDofs = build_pressure_boundary_dofs()
+        inletDofs, outletDofs, inletCorner, outletCorner = build_pressure_boundary_dofs()
 
-        bouncebackDofs = build_bounceback_dofs(mesh, V, xi_values, Q)
 
     if n % 2000 == 0:
 
         if comm.rank == 0:
             print("n = ", n, "writing to file", flush=True)
+            
+            print("massDiff = ", mass_diff, flush=True)
 
         if n > 3000:
             theta_avg = 1 #computeContactAngle(phi_n, h_min, interfaceThickness, mesh)
@@ -841,10 +842,10 @@ for n in range(numSteps):
             xh = V.interpolate(x[0], name="x")
             yh = V.interpolate(x[1], name="y")
             dof_coords = np.column_stack([xh.as_numpy, yh.as_numpy])
-            left_cl, right_cl = 1, 1 #trackCL(phi_n, dof_coords, h_min)
+            meniscusPos = trackMeniscus(phi_n, dof_coords)
 
             if comm.rank == 0:
-                print("left_cl = ", left_cl, " right_cl = ", right_cl, flush=True)
+                print("meniscus position = ", meniscusPos, flush=True)
 
         vel_expr = getVel(f_n, forceDensity)
         vel3.interpolate(ufl.as_vector([vel_expr[0], vel_expr[1], 0.0]))
@@ -865,7 +866,7 @@ for n in range(numSteps):
         if n > 3000:
             if comm.rank == 0:
                 log_file.write(f"{n:15d}"
-                            f"{right_cl:15.3f}"
+                            f"{meniscusPos:15.3f}"
                             f"{vel_mag.max():15.8g}"
                             f"{theta_avg:15.2f}\n")
                 log_file.flush()
@@ -877,3 +878,6 @@ for n in range(numSteps):
         
         mesh.writeVTK(os.path.join(outDirName, f"dens_{n:06d}"),
             pointdata=[dens_n])
+        
+        mesh.writeVTK(os.path.join(outDirName, f"mu_{n:06d}"),
+            pointdata=[mu_n])
