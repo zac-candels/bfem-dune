@@ -175,7 +175,7 @@ def create_periodic_sphere_mesh(L_x, L_y, L_z, radius,
     return filename
 
 
-h_fine = 1.4
+h_fine = 0.1
 h_coarse = 1.5
 mesh_file = "periodic_sphere.msh"
 
@@ -291,7 +291,7 @@ numSteps = int(Tfinal/dt)
 
 # ---------------- Output ----------------
 WORKDIR = os.getcwd()
-outDirName = os.path.join(WORKDIR, f"hFine{h_fine}_hCoarse{h_coarse}_dt{dt_mult_fac:1g}_new")
+outDirName = os.path.join(WORKDIR, "test")#f"hFine{h_fine}_hCoarse{h_coarse}_dt{dt_mult_fac:1g}_new")
 os.makedirs(outDirName, exist_ok=True)
 
 log_file = open(outDirName + "/simulation_log.txt", "w")
@@ -861,7 +861,7 @@ bottomDoFs, topDoFs = wall_dofs()
 def adapt_mesh():
     global f_star_arrays, f_n_arrays, mass_diag_local, inv_mass
     marker = dune.fem.GridMarker(1 - phi_n**2, refineTolerance=0.1,
-                                 coarsenTolerance=0, minLevel=0, maxLevel=30)
+                                 coarsenTolerance=0, minLevel=0, maxLevel=8)
     dune.fem.gridAdapt(marker, f_n + f_star + rhsVecCollision + rhsVecStreaming
                        + [phi_n, mu_n, zeroFn, rhs_AC_fn, rhs_Mu_fn])
     f_star_arrays = [f.as_numpy for f in f_star]
@@ -953,7 +953,7 @@ for n in range(numSteps):
             refineTolerance=0.15,
             coarsenTolerance=0.1,
             minLevel=0,
-            maxLevel=15)
+            maxLevel=8)
     
         dune.fem.gridAdapt(
             marker,

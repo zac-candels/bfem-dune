@@ -102,7 +102,7 @@ for element in mesh.elements:
 h_min = h_min*(1/2**3)
 
 Tfinal = 4500
-dt = 0.05*h_min
+dt = 0.005*h_min
 beta_mass_diff = 0.1*dt
 numSteps = int(Tfinal/dt)
 
@@ -170,18 +170,19 @@ x = ufl.SpatialCoordinate(V)
 H_gap = L_y
 X = abs(x[0] - xc)
 
-if theta_deg < 90.0 - 1e-6:
-    R_arc = H_gap/(2*np.cos(theta))
-    cx_arc = W_bridge + R_arc*np.sin(theta)
-    dist_c = ufl.sqrt((X - cx_arc)**2 + (x[1] - H_gap/2)**2)
-    d_signed = ufl.min_value(dist_c - R_arc, cx_arc - X)
-else:
-    # theta >= 90 deg: start from a straight-sided column and let the
-    # wetting boundary condition relax it.
-    d_signed = W_bridge - X
+delta = 6.0  # Half-width of the liquid stripe
 
-phiInitExpr = ufl.tanh(d_signed / (ufl.sqrt(2)*interfaceThickness))
-phiInitExpr = 1
+phiInitExpr = ufl.conditional(
+    ufl.And(
+        x[0] > L_x/2 - delta,
+        x[0] < L_x/2 + delta
+    ),
+    1.0,
+    -1.0
+)
+
+phi_n = V.interpolate(phiInitExpr, name="phi_n")
+mass_init = dune.fem.integrate((phi_n + 1) / 2)
 
 phi_n = V.interpolate(phiInitExpr, name="phi_n")
 mass_init = dune.fem.integrate((phi_n + 1) / 2)

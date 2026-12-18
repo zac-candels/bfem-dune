@@ -49,20 +49,19 @@ A_vals = 0.1
 kappa = 0.02
 sigma = np.sqrt(8*A_vals/9)
 plt.figure(figsize=(8, 5))
+N_cut = 10
 
 fileName = "/home/zcandels/bfem-dune/tests/tannerLaw2D/theta_1.5_A1_tauL0.1_viscRatio20/simulation_log.txt"
 dataArr = np.loadtxt(fileName, skiprows = 1, usecols=(0, 1, 2, 3))
 
-times = dataArr[:, 0]
-clPos = dataArr[:, 1]
-times = times[:1000]
+times = dataArr[N_cut:, 0]
+clPos = dataArr[N_cut:, 1]
 times = times - times[0]
-clPos = clPos[:1000]
 clPos = clPos - clPos[0]
 
 label = rf"$\sigma$ = {sigma:.2g}"
 
-plt.plot(times, clPos, 'o',
+plt.loglog(times[N_cut:], clPos[N_cut:], 'o',
      markersize=3,
      label=label)
 
@@ -74,14 +73,14 @@ plt.plot(times, clPos, 'o',
 
 
 # Example usage:
-K, R_fit = fit_tanners_law(times, clPos,
+K, R_fit = fit_tanners_law(times[N_cut:], clPos[N_cut:],
                            t_min=500)
 
 print(f"Tanner prefactor K = {K:.6f}")
 
 
 
-plt.plot(times, K*times**(1/7), '--',
+plt.loglog(times[N_cut:], K*times[N_cut:]**(1/7), '--',
          label=fr'Tanner fit: $\alpha t^{{1/7}}$')
 
 plt.xlabel('$t^*$', size=15)

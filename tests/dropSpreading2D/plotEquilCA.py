@@ -11,13 +11,14 @@ tauPoint01 = np.array([30.07, 44.35, 59.66, 75.099, 90.3699, 105.676, 118.46, 13
 
 tauPoint1 = np.array([33.44, 47.52, 61.84, 76.37, 91.48, 106.34, 118.18, 132.076, 145.23])
 
-tau1 = np.array([28.85, 43.05, 56.96, 71.48, 85.93, 99.72, 112.93, 125.54, 136.62])
+tau1 = np.array([33.53, 48.166, 62.71, 77.017, 91.888, 106.76, 117.96, 131.75, 144.74])
 
 plt.rcParams['text.usetex'] = True
 plt.figure()
-plt.plot(-wettingPotential, theta, label="Theory", color="orange")
+plt.plot(-wettingPotential, theta, label="Theory")
 plt.plot(-wettingPotentialDiscrete, tauPoint01, 'o', label=r"$\tau=0.01$")
-plt.plot(-wettingPotentialDiscrete, tauPoint1, '+', label=r"$\tau=0.1$", color="black")
+plt.plot(-wettingPotentialDiscrete, tauPoint1, '+', label=r"$\tau=0.1$")
+plt.plot(-wettingPotentialDiscrete, tauPoint1, 'x', label=r"$\tau=1$")
 plt.xlabel(r"$\Omega$",size=18)
 plt.ylabel(r"$\theta_e({\circ})$", size=18)
 plt.legend()
@@ -39,7 +40,11 @@ tauPoint1_height = [1.45096, 1.737, 1.9953, 2.236, 2.476, 2.7,
 tauPoint1_diam = [12.77 - 3.1086, 11.932-4.04, 11.3279-4.666, 10.834-5.152,
                   10.414-5.588, 10.03-5.986, 9.699-6.28, 9.337-6.626, 8.99-6.98]
 
-for i in range(len(tauPoint01_height)):
-    print("CA = ", computeContactAngle(tauPoint01_height[i], tauPoint01_diam[i]))
+tau1_height = [1.45586, 1.751, 2.015, 2.249, 2.482, 2.71, 2.852, 3.04, 3.196]
+
+tau1_diam = [12.724 - 3.06, 11.834-3.999, 11.234-4.621, 10.813-5.16, 10.4-5.597, 10.02-5.992, 9.7-6.27, 9.343-6.62, 8.98894-6.95745]
+
+for i in range(len(tau1_height)):
+    print("CA = ", computeContactAngle(tau1_height[i], tau1_diam[i]))
     
     
