@@ -1,3 +1,9 @@
+"""2D droplet on a wall: Allen-Cahn phase field + Navier-Stokes (projection
+method) with DUNE-FEM.  Velocity and pressure are solved with PETSc (works in
+parallel); phi and mu are advanced explicitly with a lumped mass matrix.
+
+Run:  python nsfem_clean.py   or   mpirun -np N python nsfem_clean.py
+"""
 import os
 os.environ["DUNE_LOG_LEVEL"] = "ERROR"
 
@@ -30,42 +36,70 @@ xc, yc = L_x/2, R0 - 0.6*R0
 
 useAMR = True
 if useAMR:
-    Nx, Ny, maxLevel = 40, 10, 5      # coarse base mesh, refined at the interface
+    Nx, Ny, maxLevel = 40, 10, 5   # coarse base mesh, refined at the interface
 else:
     Nx, Ny, maxLevel = 120, 40, 0
-adaptEvery = 10
-outEvery = 200
 
-WORKDIR = os.getcwd()
-outDirName = os.path.join(WORKDIR, "test")
+# Re-adapt the mesh to the moving interface every adaptEvery steps
+# (0 = static mesh, refined only around the initial interface).
+# Adapting PETSc-storage functions is lightly tested: after the first
+# adaptation, max|u| in the log should not jump.
+adaptEvery = 100
+outEvery = 100
+
+outDirName = os.path.join(os.getcwd(), "test")
 os.makedirs(outDirName, exist_ok=True)
+
+
+def phi_init(xx):
+    """Initial tanh profile of the droplet, for spatial coordinate xx."""
+    return -ufl.tanh((ufl.sqrt(pow(xx[0] - xc, 2) + pow(xx[1] - yc, 2)) - R0)
+                     / (ufl.sqrt(2)*interfaceThickness))
+
+
+def adapt_to_interface(phi, functions):
+    marker = dune.fem.GridMarker(
+        1 - phi**2,
+        refineTolerance=0.2,
+        coarsenTolerance=0.1,
+        minLevel=0,
+        maxLevel=maxLevel)
+    dune.fem.gridAdapt(marker, functions)
 
 
 #%% Mesh
 
 domain = dune.grid.cartesianDomain([0.0, 0.0], [L_x, L_y], [Nx, Ny])
-
 mesh = dune.fem.view.adaptiveLeafGridView(
     dune.alugrid.aluConformGrid(domain, lbMethod=9))
 mesh.hierarchicalGrid.loadBalance()
 
+# longest edge of the coarse mesh (before refinement)
 h_min = np.inf
 for element in mesh.elements:
     corners = np.asarray(element.geometry.corners)
-    h_element = max(
-        np.linalg.norm(a - b)
-        for i, a in enumerate(corners)
-        for b in corners[i + 1:]
-    )
+    h_element = max(np.linalg.norm(a - b)
+                    for i, a in enumerate(corners)
+                    for b in corners[i + 1:])
     h_min = min(h_min, h_element)
 h_min = comm.min(float(h_min))
 
+# Pre-refine around the initial interface using a throwaway function on
+# default storage, before any PETSc-storage space exists.
+if maxLevel > 0:
+    tmpSpace = dune.fem.space.lagrange(mesh, order=1)
+    xt = ufl.SpatialCoordinate(tmpSpace)
+    phi_t = tmpSpace.interpolate(phi_init(xt), name="phi_t")
+    for _ in range(maxLevel):
+        adapt_to_interface(phi_t, [phi_t])
+        phi_t.interpolate(phi_init(xt))
+
 # time step tied to the finest mesh size (the explicit phi/mu stage needs it)
 if useAMR:
-    h_min = h_min * (1/2**3)
-    dt = 0.05 * h_min
+    h_min = h_min / 2**3
+    dt = 0.1 * h_min
 else:
-    dt = 0.01
+    dt = 0.1
 beta_mass_diff = 0.01*dt
 numSteps = int(Tfinal/dt)
 
@@ -93,16 +127,12 @@ vel3 = V_vec3.interpolate(dune.ufl.Constant((0, 0, 0)), name="vel")
 
 x = ufl.SpatialCoordinate(phiFnSpace)
 
-phiInitExpr = -ufl.tanh((ufl.sqrt(pow(x[0]-xc, 2) + pow(x[1]-yc, 2)) - R0)
-                        / (ufl.sqrt(2)*interfaceThickness))
-
 vel_n = velFnSpace.interpolate((0.0, 0.0), "vel_n")
 vel_star = vel_n.copy(name="vel_star")
 vel_nP1 = vel_n.copy(name="vel_nP1")
-
 pres_star = presFnSpace.interpolate(0, "pres_star")
 
-phi_n = phiFnSpace.interpolate(phiInitExpr, name="phi_n")
+phi_n = phiFnSpace.interpolate(phi_init(x), name="phi_n")
 phi_nP1 = phi_n.copy(name="phi_nP1")
 mu_n = phiFnSpace.interpolate(0, "mu_n")
 
@@ -111,33 +141,34 @@ zeroPresFn = presFnSpace.zero.copy()
 zeroFn = phiFnSpace.zero.copy()
 
 rhsFnTentVel = velFnSpace.zero.copy()
-rhsFnVelCorrection = velFnSpace.zero.copy()
 rhsFnPresStep = presFnSpace.zero.copy()
+rhsFnVelCorrection = velFnSpace.zero.copy()
 rhs_AC_fn = phiFnSpace.zero.copy()
 rhs_Mu_fn = phiFnSpace.zero.copy()
 
-mass_diff = dune.ufl.Constant(1e-9)
-
-# everything that has to survive (or be re-zeroed) when the mesh changes
+# everything that has to survive (or be re-zeroed) if the mesh is re-adapted
 all_fns = [vel_n, vel_star, vel_nP1, pres_star,
            phi_n, phi_nP1, mu_n,
            zeroVelFn, zeroPresFn, zeroFn,
            rhsFnTentVel, rhsFnVelCorrection, rhsFnPresStep,
            rhs_AC_fn, rhs_Mu_fn]
 
+# mass-conservation correction: current deviation of the phase-field mass
+mass_init = dune.fem.integrate((phi_n + 1) / 2)
+mass_diff = dune.ufl.Constant(1e-9)
 
-#%% Boundary conditions
+
+#%% Boundary conditions (no-slip on all four walls)
 
 zeroVelocity = ufl.as_vector([0.0, 0.0])
-
-noSlipLower = DirichletBC(velFnSpace, zeroVelocity, x[1] <= 1e-8)
-noSlipUpper = DirichletBC(velFnSpace, zeroVelocity, L_y - x[1] <= 1e-8)
-noSlipLeft = DirichletBC(velFnSpace, zeroVelocity, x[0] <= 1e-8)
-noSlipRight = DirichletBC(velFnSpace, zeroVelocity, L_x - x[0] <= 1e-8)
-bcVel = [noSlipLeft, noSlipRight, noSlipUpper, noSlipLower]
-
-# pin the pressure at the corner node (all walls are no-slip -> pure Neumann)
-pressurePin = DirichletBC(presFnSpace, 0, x[0]**2 + x[1]**2 <= 1e-8)
+bcVel = [
+    DirichletBC(velFnSpace, zeroVelocity, x[0] <= 1e-8),         # left
+    DirichletBC(velFnSpace, zeroVelocity, L_x - x[0] <= 1e-8),   # right
+    DirichletBC(velFnSpace, zeroVelocity, x[1] <= 1e-8),         # bottom
+    DirichletBC(velFnSpace, zeroVelocity, L_y - x[1] <= 1e-8),   # top
+]
+# The pressure problem is pure Neumann: its constant null space is handled
+# in the solver (see make_pressure_ksp), not with a pinned DOF.
 
 
 #%% Bilinear and linear forms
@@ -156,7 +187,7 @@ velCorrectionBilinForm = ufl.dot(velTrialFn, velTestFn)*ufl.dx
 velCorrectionLinForm = ufl.dot(vel_star, velTestFn)*ufl.dx \
     - dt*ufl.dot(ufl.grad(pres_star), velTestFn)*ufl.dx
 
-# NOTE: no phi_n*test term here; phi_n is added back after the lumped division
+# Increment only: phi_n is added back after the lumped-mass division.
 lin_form_AC = - dt*phiTestFn*ufl.dot(vel_n, ufl.grad(phi_n))*ufl.dx \
     - dt*M_tilde*phiTestFn*mu_n*ufl.dx \
     - (beta_mass_diff/dt)*mass_diff*ufl.sqrt(ufl.dot(ufl.grad(phi_n), ufl.grad(phi_n)))*phiTestFn*ufl.dx \
@@ -172,7 +203,7 @@ lin_form_mu = A*phi_n*(phi_n**2 - 1)*phiTestFn*ufl.dx \
 tentVelOp = dune.fem.operator.galerkin(
     [tentVelLinForm - ufl.dot(velTrialFn, velTestFn)*ufl.dx] + bcVel)
 presStepOp = dune.fem.operator.galerkin(
-    [presStepLinForm - presTrialFn*presTestFn*ufl.dx, pressurePin])
+    presStepLinForm - presTrialFn*presTestFn*ufl.dx)
 velCorrectionOp = dune.fem.operator.galerkin(
     [velCorrectionLinForm - ufl.dot(velTrialFn, velTestFn)*ufl.dx] + bcVel)
 
@@ -193,70 +224,85 @@ def build_lumped_mass():
     return lumpVec.as_numpy.copy()
 
 
-def make_ksp(petscMat, kind):
+def make_velocity_ksp(petscMat):
     ksp = PETSc.KSP().create(comm=PETSc.COMM_WORLD)
     ksp.setOperators(petscMat)
     if PETSc.COMM_WORLD.size == 1:
-        ksp.setType("preonly")
-        ksp.getPC().setType("lu")           # PETSc's own LU (serial)
+        ksp.setType("preonly")              # direct solve (PETSc LU)
+        ksp.getPC().setType("lu")
     else:
         ksp.setType("gmres")
         ksp.setTolerances(rtol=1e-10)
         ksp.setInitialGuessNonzero(True)
-        ksp.getPC().setType("gamg" if kind == "pressure" else "bjacobi")
-    ksp.setFromOptions()                    # allows -ksp_monitor etc.
-    try:
-        ksp.setUp()
-    except PETSc.Error:
-        # e.g. no built-in LU for this matrix type: iterate instead
-        ksp.setType("gmres")
-        ksp.setTolerances(rtol=1e-12)
-        ksp.setInitialGuessNonzero(True)
         ksp.getPC().setType("bjacobi")
-        ksp.setUp()
+    ksp.setErrorIfNotConverged(True)        # fail loudly, never pass NaN on
+    ksp.setFromOptions()                    # allows e.g. -ksp_monitor
+    ksp.setUp()
     return ksp
 
 
-_keepAlive = {}      # the KSPs reference these matrices; keep them alive
+def make_pressure_ksp(petscMat):
+    nsp = PETSc.NullSpace().create(constant=True, comm=PETSc.COMM_WORLD)
+    petscMat.setNullSpace(nsp)
+    petscMat.setTransposeNullSpace(nsp)
+    ksp = PETSc.KSP().create(comm=PETSc.COMM_WORLD)
+    ksp.setOperators(petscMat)
+    ksp.setType("cg")
+    ksp.setTolerances(rtol=1e-10)
+    ksp.setInitialGuessNonzero(True)
+    ksp.getPC().setType("gamg")
+    ksp.setErrorIfNotConverged(True)
+    ksp.setFromOptions()
+    ksp.setUp()
+    return ksp, nsp
+
+
+_matrices = {}   # the KSPs reference these matrices; keep them alive
 
 
 def rebuild_solvers():
-    """Reassemble matrices + factorizations; call after every gridAdapt."""
-    global tentVelKSP, presStepKSP, velCorrectionKSP
-    _keepAlive["tent"] = dune.fem.assemble([tentVelBilinForm] + bcVel)
-    _keepAlive["pres"] = dune.fem.assemble([presStepBilinForm, pressurePin])
-    _keepAlive["corr"] = dune.fem.assemble([velCorrectionBilinForm] + bcVel)
-    tentVelKSP = make_ksp(_keepAlive["tent"].as_petsc, "vel")
-    presStepKSP = make_ksp(_keepAlive["pres"].as_petsc, "pressure")
-    velCorrectionKSP = make_ksp(_keepAlive["corr"].as_petsc, "vel")
+    """(Re)assemble matrices and solvers; returns the lumped mass vector."""
+    global tentVelKSP, presStepKSP, velCorrectionKSP, presNullSpace
+    _matrices["tent"] = dune.fem.assemble([tentVelBilinForm] + bcVel)
+    _matrices["pres"] = dune.fem.assemble(presStepBilinForm)
+    _matrices["corr"] = dune.fem.assemble([velCorrectionBilinForm] + bcVel)
+    tentVelKSP = make_velocity_ksp(_matrices["tent"].as_petsc)
+    velCorrectionKSP = make_velocity_ksp(_matrices["corr"].as_petsc)
+    presStepKSP, presNullSpace = make_pressure_ksp(_matrices["pres"].as_petsc)
     return build_lumped_mass()
 
 
-#%% Adaptive mesh refinement
+def sync(df):
+    """Refresh ghost entries after writing into a function through PETSc.
 
-def adapt(functions):
-    marker = dune.fem.GridMarker(
-        1 - phi_n**2,
-        refineTolerance=0.6,
-        coarsenTolerance=0.2,
-        minLevel=0,
-        maxLevel=maxLevel)
-    dune.fem.gridAdapt(marker, functions)
+    KSP.solve only writes the entries a rank owns; without this, shared DOFs
+    on the other ranks stay stale. Not needed on a single rank.
+    """
+    if PETSc.COMM_WORLD.size > 1:
+        df.as_petsc.ghostUpdate()
 
 
-# refine around the initial interface before starting
-for _ in range(maxLevel):
-    adapt(all_fns)
-    phi_n.interpolate(phiInitExpr)
+def contact_lines():
+    """x-positions of the left/right contact lines (phi = 0 on the bottom wall).
 
-# after pre-refinement, so the reference mass matches the refined mesh
-mass_init = dune.fem.integrate((phi_n + 1) / 2)
+    Exact on one rank; in parallel a crossing between DOFs that live on
+    different ranks can be missed.
+    """
+    xs = phiFnSpace.interpolate(x[0], name="x_dof").as_numpy
+    ys = phiFnSpace.interpolate(x[1], name="y_dof").as_numpy
+    wall = np.abs(ys) < 1e-8
+    order = np.argsort(xs[wall])
+    xw, pw = xs[wall][order], phi_n.as_numpy[wall][order]
+    k = np.where(pw[:-1]*pw[1:] < 0)[0]
+    xz = xw[k] - pw[k]*(xw[k+1] - xw[k])/(pw[k+1] - pw[k])
+    return (comm.min(float(xz.min()) if len(xz) else np.inf),
+            comm.max(float(xz.max()) if len(xz) else -np.inf))
+
 
 mass_diag_local = rebuild_solvers()
 
 if comm.rank == 0:
-    print("about to start time marching, dt =", dt, "steps =", numSteps,
-          flush=True)
+    print(f"dt = {dt}, steps = {numSteps}", flush=True)
 
 
 #%% Time marching
@@ -265,21 +311,25 @@ t = 0.0
 for n in range(numSteps):
     t += dt
 
-    # RHS for phi, mu
+    # right-hand sides for phi, mu
     phi_form_op(zeroFn, rhs_AC_fn)
     mu_form_op(zeroFn, rhs_Mu_fn)
 
     # tentative velocity
     tentVelOp(zeroVelFn, rhsFnTentVel)
     tentVelKSP.solve(rhsFnTentVel.as_petsc, vel_star.as_petsc)
+    sync(vel_star)
 
-    # pressure
+    # pressure (pure Neumann: remove the null-space component of the rhs)
     presStepOp(zeroPresFn, rhsFnPresStep)
+    presNullSpace.remove(rhsFnPresStep.as_petsc)
     presStepKSP.solve(rhsFnPresStep.as_petsc, pres_star.as_petsc)
+    sync(pres_star)
 
     # velocity correction
     velCorrectionOp(zeroVelFn, rhsFnVelCorrection)
     velCorrectionKSP.solve(rhsFnVelCorrection.as_petsc, vel_nP1.as_petsc)
+    sync(vel_nP1)
 
     # phi, mu (explicit, lumped mass)
     phi_nP1.as_numpy[:] = rhs_AC_fn.as_numpy / mass_diag_local + phi_n.as_numpy
@@ -289,11 +339,12 @@ for n in range(numSteps):
     vel_n.assign(vel_nP1)
 
     mass_n = dune.fem.integrate((phi_n + 1) / 2)
-    mass_diff.assign(mass_n - mass_init)
+    if not np.isfinite(mass_n):
+        raise RuntimeError(f"non-finite phase-field mass at step {n}")
+    mass_diff.assign(float(mass_n - mass_init))
 
-    # adapt mesh, then rebuild everything tied to the old mesh
-    if useAMR and n % adaptEvery == 0:
-        adapt(all_fns)
+    if adaptEvery and n % adaptEvery == 0:
+        adapt_to_interface(phi_n, all_fns)
         mass_diag_local = rebuild_solvers()
 
     if n % outEvery == 0:
@@ -303,10 +354,14 @@ for n in range(numSteps):
         phimin = comm.min(float(phi_n.as_numpy.min()))
         phimax = comm.max(float(phi_n.as_numpy.max()))
 
+        x_left, x_right = contact_lines()
+
         if comm.rank == 0:
             print(f"n={n} t={t:.4f} max|u|={vmax:.3e} "
                   f"mass_diff={mass_n - mass_init:.3e} "
-                  f"phi=[{phimin:.3f},{phimax:.3f}]", flush=True)
+                  f"phi=[{phimin:.3f},{phimax:.3f}] "
+                  f"CL offset from x={L_x/2}: left={L_x/2 - x_left:.3f} "
+                  f"right={x_right - L_x/2:.3f}", flush=True)
 
         mesh.writeVTK(os.path.join(outDirName, f"vel_{n:06d}"),
                       pointdata=[vel3])

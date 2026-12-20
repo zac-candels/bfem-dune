@@ -15,14 +15,14 @@ from dune.alugrid import aluConformGrid
 from dune.fem.view import adaptiveLeafGridView
 
 #%% Physical / numerical parameters
-A = 1
+A = 1.5
 kappa = 0.02
 interfaceThickness = np.sqrt(kappa/A)
-M_tilde = 10
+M_tilde = 1
 
 # Wetting: contact angle (measured through the liquid, phi = +1)
 theta_out_deg = 90      # outside the capillary tube
-theta_tube_deg = 60     # on the inner faces of the capillary tube
+theta_tube_deg = 80     # on the inner faces of the capillary tube
 cos_theta_out = np.cos(np.radians(theta_out_deg))
 cos_theta_tube = np.cos(np.radians(theta_tube_deg))
 
@@ -72,7 +72,8 @@ log_file.flush()
 rho_init = 1.0
 nu = 1/3
 c_s = np.sqrt(1/3)
-tau = 0.1
+tau_1 = 0.5    # relaxation time in the phi = +1 phase (the drop, as phi_init = -tanh(x - xc))
+tau_2 = tau_1/50  
 
 #%% Build mesh (box with two plates removed) with gmsh
 
@@ -204,6 +205,8 @@ phiInitExpr = ufl.tanh((liquid_level - x[1]) / (ufl.sqrt(2)*interfaceThickness))
 phi_n = V.interpolate(phiInitExpr, name="phi_n")
 mass_init = dune.fem.integrate((phi_n + 1) / 2)
 mass_diff = dune.ufl.Constant(1e-9)
+
+tau =(1 + phi_n)*tau_1/2 + (1 - phi_n)*tau_2/2
 
 # Body force: capillary force mu*grad(phi) (+ optional gravity on the liquid)
 gravityForce = ufl.as_vector((0.0, -g_grav*(phi_n + 1)/2))
