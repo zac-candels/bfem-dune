@@ -45,7 +45,7 @@ else:
 # Adapting PETSc-storage functions is lightly tested: after the first
 # adaptation, max|u| in the log should not jump.
 adaptEvery = 100
-outEvery = 100
+outEvery = 1000
 
 outDirName = os.path.join(os.getcwd(), "test")
 os.makedirs(outDirName, exist_ok=True)

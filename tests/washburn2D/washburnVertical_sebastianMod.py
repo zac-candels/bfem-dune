@@ -18,7 +18,13 @@ from dune.fem.view import adaptiveLeafGridView
 A = 1.5
 kappa = 0.02
 interfaceThickness = np.sqrt(kappa/A)
-M_tilde = 1
+M_tilde = 0.00001
+
+rho_init = 1.0
+nu = 1/3
+c_s = np.sqrt(1/3)
+tau_1 = 0.25    # relaxation time in the phi = +1 phase (the drop, as phi_init = -tanh(x - xc))
+tau_2 = tau_1/50  
 
 # Wetting: contact angle (measured through the liquid, phi = +1)
 theta_out_deg = 90      # outside the capillary tube
@@ -45,21 +51,21 @@ xi_values = np.asarray([
 
 #%% Geometry: box + capillary tube (two parallel solid plates in 2D)
 L_x = 10
-L_y = 6
-liquid_level = L_y/3            # initial free-surface height
+L_y = 10
+liquid_level = L_y/4            # initial free-surface height
 
 tube_xc = L_x/2                 # tube centre line
 tube_gap = 1.5                  # inner width of the capillary
 tube_wall = 0.3                 # plate thickness
 tube_y0 = 0.6                   # bottom end of the tube (below liquid_level)
-tube_y1 = 4.5                   # top end of the tube (above liquid_level)
-mesh_h = 0.25                   # coarse mesh size (before adaptive refinement)
+tube_y1 = 8                   # top end of the tube (above liquid_level)
+mesh_h = 0.75                   # coarse mesh size (before adaptive refinement)
 
 assert tube_y0 < liquid_level < tube_y1, "tube must be partially immersed"
 
 #%% Prepare output
 WORKDIR = os.getcwd()
-outDirName = os.path.join(WORKDIR, "capillaryImbibition")
+outDirName = os.path.join(WORKDIR, f"sebastianMod_tauL{tau_1}_M{M_tilde}")
 os.makedirs(outDirName, exist_ok=True)
 
 log_file = open(outDirName + "/simulation_log.txt", "w")
@@ -80,11 +86,7 @@ diagnostic_file.write(
 diagnostic_file.flush()
 previous_diag = None
 
-rho_init = 1.0
-nu = 1/3
-c_s = np.sqrt(1/3)
-tau_1 = 0.5    # relaxation time in the phi = +1 phase (the drop, as phi_init = -tanh(x - xc))
-tau_2 = tau_1/50  
+
 
 #%% Build mesh (box with two plates removed) with gmsh
 
@@ -482,8 +484,8 @@ mass_diag_local = build_solvers()
 
 def adapt_mesh():
     global f_star_arrays, f_n_arrays, mass_diag_local
-    marker = dune.fem.GridMarker(1 - phi_n**2, refineTolerance=0.15,
-                                  coarsenTolerance=0.1, minLevel=0, maxLevel=5)
+    marker = dune.fem.GridMarker(1 - phi_n**2, refineTolerance=0.1,
+                                  coarsenTolerance=0.01, minLevel=0, maxLevel=8)
     dune.fem.gridAdapt(marker, f_n + f_star + rhsVecCollision + rhsVecStreaming
                         + [phi_n, mu_n, zeroFn, rhs_AC_fn, rhs_Mu_fn])
     f_star_arrays = [f.as_numpy for f in f_star]
@@ -563,10 +565,10 @@ for n in range(numSteps):
 
         marker = dune.fem.GridMarker(
             1 - phi_n**2,
-            refineTolerance=0.15,
-            coarsenTolerance=0.1,
+            refineTolerance=0.1,
+            coarsenTolerance=0.01,
             minLevel=0,
-            maxLevel=5)
+            maxLevel=8)
 
         dune.fem.gridAdapt(
             marker,

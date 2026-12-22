@@ -18,7 +18,7 @@ from dune.fem.view import adaptiveLeafGridView
 A = 1.5
 kappa = 0.02
 interfaceThickness = np.sqrt(kappa/A)
-M_tilde = 1
+M_tilde = 0.001
 
 # Wetting: contact angle (measured through the liquid, phi = +1)
 theta_out_deg = 90      # outside the capillary tube
@@ -60,7 +60,7 @@ assert tube_y0 < liquid_level < tube_y1, "tube must be partially immersed"
 
 #%% Prepare output
 WORKDIR = os.getcwd()
-outDirName = os.path.join(WORKDIR, "capillaryImbibition_cyzMod")
+outDirName = os.path.join(WORKDIR, f"cyzMod_M{M_tilde}")
 os.makedirs(outDirName, exist_ok=True)
 
 log_file = open(outDirName + "/simulation_log.txt", "w")
