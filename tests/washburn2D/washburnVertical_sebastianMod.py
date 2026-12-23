@@ -23,7 +23,7 @@ M_tilde = 0.00001
 rho_init = 1.0
 nu = 1/3
 c_s = np.sqrt(1/3)
-tau_1 = 0.25    # relaxation time in the phi = +1 phase (the drop, as phi_init = -tanh(x - xc))
+tau_1 = 0.5    # relaxation time in the phi = +1 phase (the drop, as phi_init = -tanh(x - xc))
 tau_2 = tau_1/50  
 
 # Wetting: contact angle (measured through the liquid, phi = +1)
@@ -65,7 +65,7 @@ assert tube_y0 < liquid_level < tube_y1, "tube must be partially immersed"
 
 #%% Prepare output
 WORKDIR = os.getcwd()
-outDirName = os.path.join(WORKDIR, f"sebastianMod_tauL{tau_1}_M{M_tilde}")
+outDirName = os.path.join(WORKDIR, f"sebastianMod_tauL{tau_1}_M{M_tilde}_meshSize{mesh_h}")
 os.makedirs(outDirName, exist_ok=True)
 
 log_file = open(outDirName + "/simulation_log.txt", "w")
@@ -146,7 +146,7 @@ h_min = comm.min(h_min)
 h_min = h_min*(1/2**3)
 
 Tfinal = 1500
-dt = 0.05*h_min
+dt = 0.01*h_min
 dt_c = dune.ufl.Constant(dt, name="dt")
 beta_mass_diff = 0.01*dt_c
 numSteps = int(Tfinal/dt)
@@ -482,15 +482,20 @@ mass_diag_local = build_solvers()
 
 #%% Refine mesh once before time-stepping commences
 
+transfer = f_n + [phi_n, mu_n, velocity_n, zeroFn, zeroF]
+
 def adapt_mesh():
-    global f_star_arrays, f_n_arrays, mass_diag_local
+    global f_star_arrays, f_n_arrays, mass_diag_local, inv_mass
     marker = dune.fem.GridMarker(1 - phi_n**2, refineTolerance=0.1,
-                                  coarsenTolerance=0.01, minLevel=0, maxLevel=8)
-    dune.fem.gridAdapt(marker, f_n + f_star + rhsVecCollision + rhsVecStreaming
-                        + [phi_n, mu_n, zeroFn, rhs_AC_fn, rhs_Mu_fn])
+                                 coarsenTolerance=0.01, minLevel=0, maxLevel=8)
+    dune.fem.gridAdapt(marker, transfer)
+
+    # Old numpy views refer to the pre-adaptation storage
     f_star_arrays = [f.as_numpy for f in f_star]
     f_n_arrays    = [f.as_numpy for f in f_n]
+
     mass_diag_local = build_solvers()
+    inv_mass = 1.0 / mass_diag_local
 
 for _ in range(8):                       # before the time loop
     phi_n.interpolate(phiInitExpr)       # re-sample exact profile on current mesh
@@ -507,9 +512,6 @@ if comm.rank == 0:
 
 for n in range(numSteps):
 
-    phi_form_op(zeroFn, rhs_AC_fn)
-    mu_form_op(zeroFn, rhs_Mu_fn)
-
     # --- force (depends only on mu_n, phi_n, unchanged until end of step)
     F_op(zeroF, rhsF)
     Fv = F_h.as_numpy.reshape(-1, 2)
@@ -521,6 +523,9 @@ for n in range(numSteps):
     u = (getMomDensity(f_n_arrays) + 0.5*dt*Fv) / rho[:, None]
     velocity_n.as_numpy.reshape(-1, 2)[:] = u
     velStar_n.as_numpy.reshape(-1, 2)[:] = u
+    
+    phi_form_op(zeroFn, rhs_AC_fn)
+    mu_form_op(zeroFn, rhs_Mu_fn)
 
     # Do collision
     for idx in range(Q):
@@ -559,24 +564,17 @@ for n in range(numSteps):
     mass_diff.assign( mass_n - mass_init )
 
     phi_a, mu_a = phi_n.as_numpy, mu_n.as_numpy
-    rho = sum(f_n_arrays)
+    rho = np.sum(f_n_arrays, axis=0)
+
+    if n % 1000 == 0:
+        print("Density min:", np.min(rho))
+        print("Density max:", np.max(rho))
+        print("Non-positive density:",
+              np.sum(rho <= 0.0))
 
     if n % 100 == 0:
 
-        marker = dune.fem.GridMarker(
-            1 - phi_n**2,
-            refineTolerance=0.1,
-            coarsenTolerance=0.01,
-            minLevel=0,
-            maxLevel=8)
-
-        dune.fem.gridAdapt(
-            marker,
-            f_n
-            + f_star
-            + rhsVecCollision
-            + rhsVecStreaming
-            + [phi_n, mu_n, zeroFn, rhs_AC_fn, rhs_Mu_fn])
+        adapt_mesh()
 
         # IMPORTANT:
         # Never use the old .as_numpy references after gridAdapt.
@@ -588,6 +586,7 @@ for n in range(numSteps):
             f_n[idx].as_numpy for idx in range(Q)]
 
         mass_diag_local = build_solvers()
+        zeroF.as_numpy[:] = 0.0
 
         inv_mass = build_inv_mass()
 

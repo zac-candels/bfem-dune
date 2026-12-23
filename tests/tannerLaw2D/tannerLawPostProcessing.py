@@ -1,9 +1,11 @@
 import numpy as np
 import matplotlib.pyplot as plt 
 
+plt.close('all')
+
 def fit_tanners_law(t, R, t_min=None, t_max=None):
     """
-    Fit R(t) = K * t^(1/10) using linear least squares.
+    Fit R(t) = K * t^(1/7) using linear least squares.
 
     Parameters
     ----------
@@ -41,7 +43,7 @@ def fit_tanners_law(t, R, t_min=None, t_max=None):
     # Linear least-squares fit through the origin
     K = np.sum(x * R_data) / np.sum(x**2)
 
-    R_fit = K * t**(1/10)
+    R_fit = K * t**(1/7)
 
     return K, R_fit
 
@@ -49,42 +51,39 @@ A_vals = 0.1
 kappa = 0.02
 sigma = np.sqrt(8*A_vals/9)
 plt.figure(figsize=(8, 5))
-N_cut = 10
 
-fileName = "/home/zcandels/bfem-dune/tests/tannerLaw2D/theta_1.5_A1_tauL0.1_viscRatio20/simulation_log.txt"
+# fileName = "/home/zcandels/tannersLaw/tests/tannerLaw2D/M1_A1_tauL0.1_viscRatio50/simulation_log.txt"
+# dataArr = np.loadtxt(fileName, skiprows = 1, usecols=(0, 1, 2, 3))
+
+# fileName = "/home/zcandels/tannersLaw/tests/tannerLaw2D/M10_A2_tauL1_viscRatio50/simulation_log.txt"
+# dataArr = np.loadtxt(fileName, skiprows = 1, usecols=(0, 1, 2, 3))
+
+fileName = "/home/zcandels/tannersLaw/tests/tannerLaw2D/M1_A2_tauL0.1_viscRatio50/simulation_log.txt"
 dataArr = np.loadtxt(fileName, skiprows = 1, usecols=(0, 1, 2, 3))
 
-times = dataArr[N_cut:, 0]
-clPos = dataArr[N_cut:, 1]
-times = times - times[0]
-clPos = clPos - clPos[0]
+
+Tstart = 100
+Tend = 250
+
+times = dataArr[:, 0]
+clPos = dataArr[:, 1]
+times = times[:] - times[0]
+clPos = clPos[:] - clPos[0]
+diff = max(times[Tstart:Tend]**(1/7) - (clPos[Tstart:Tend]) )
+clPos = clPos + diff - 0.05
+clPos = clPos/2
 
 label = rf"$\sigma$ = {sigma:.2g}"
 
-plt.loglog(times[N_cut:], clPos[N_cut:], 'o',
+
+plt.loglog(times[Tstart:Tend], clPos[Tstart:Tend], 'o',
      markersize=3,
-     label=label)
+     label="Simulation")
+plt.loglog(times[Tstart:Tend], times[Tstart:Tend]**(1/7)/2, label="Theory")
 
-# plt.figure()
-# plt.plot(times, clPos)
-# plt.plot(times, 1.834*times**(1/10))
-
-
-
-
-# Example usage:
-K, R_fit = fit_tanners_law(times[N_cut:], clPos[N_cut:],
-                           t_min=500)
-
-print(f"Tanner prefactor K = {K:.6f}")
-
-
-
-plt.loglog(times[N_cut:], K*times[N_cut:]**(1/7), '--',
-         label=fr'Tanner fit: $\alpha t^{{1/7}}$')
-
-plt.xlabel('$t^*$', size=15)
-plt.ylabel(r'$r_{cl}^*$', size=15)
+plt.rcParams['text.usetex'] = True
+plt.xlabel(r'$t^*$', size=22)
+plt.ylabel(r'$r_{cl}^*/R_0$', size=22)
 plt.legend()
 plt.grid()
 plt.show()

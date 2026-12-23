@@ -1,6 +1,6 @@
 import os
 os.environ["DUNE_LOG_LEVEL"] = "ERROR"
-
+from mpi4py import MPI
 from scipy.sparse import linalg
 from math import sqrt
 import matplotlib.pyplot as plt
@@ -402,7 +402,7 @@ velSquared = ufl.inner(velocity_n, velocity_n)
 if comm.rank == 0:
     print("about to start making AC forms \n\n", flush=True)
 
-lin_form_AC = phi_n * v * ufl.dx - dt*v*ufl.dot(velocity_n, ufl.grad(phi_n))*ufl.dx\
+lin_form_AC = - dt*v*ufl.dot(velocity_n, ufl.grad(phi_n))*ufl.dx\
     - dt*M_tilde*v*mu_n*ufl.dx - (beta_mass_diff/dt)*mass_diff*ufl.sqrt( ufl.dot(ufl.grad(phi_n), ufl.grad(phi_n)) )*v*ufl.dx\
         - 0.5*dt**2 * ufl.dot(velocity_n, ufl.grad(v)) * ufl.dot(velocity_n, ufl.grad(phi_n)) *ufl.dx
 
@@ -427,8 +427,7 @@ for idx in range(Q):
         * body_Force(velStar_n, idx, forceDensity) * ufl.dx
 
 
-    lin_form_idx = f_star[idx]*v*ufl.dx\
-        - dt*v*ufl.inner(xi[idx], ufl.grad(f_star[idx]))*ufl.dx\
+    lin_form_idx = - dt*v*ufl.inner(xi[idx], ufl.grad(f_star[idx]))*ufl.dx\
         + dt*v*body_Force(velStar_n, idx, forceDensity)*ufl.dx\
         + double_dot_product_term\
         + dot_product_force_term
@@ -445,7 +444,7 @@ for idx in range(Q):
         density,
         velSquared)
         
-    lin_form_coll = (f_n[idx] - dt/(tau) * (f_n[idx] - f_eq_idx) )*v*ufl.dx
+    lin_form_coll = -dt/tau * (f_n[idx] - f_eq_idx)*v*ufl.dx
 
     linear_forms_stream.append(lin_form_idx)
     linear_forms_collision.append(lin_form_coll)
@@ -507,148 +506,58 @@ for idx in range(Q):
  
     
 def build_solvers():
-    x_dof = V.interpolate(
-        x[0],
-        name="x_dof"
-    ).as_numpy.copy()
+    # 1. Get local DOF coordinates on this rank
+    x_local = V.interpolate(x[0], name="x_dof").as_numpy.copy()
+    y_local = V.interpolate(x[1], name="y_dof").as_numpy.copy()
+    N_local = len(x_local)
 
-    y_dof = V.interpolate(
-        x[1],
-        name="y_dof"
-    ).as_numpy.copy()
+    # 2. Gather coordinates from all ranks globally using mpi4py
+    x_global_list = MPI.COMM_WORLD.allgather(x_local)
+    y_global_list = MPI.COMM_WORLD.allgather(y_local)
 
-    N = len(x_dof)
+    x_full = np.concatenate(x_global_list)
+    y_full = np.concatenate(y_global_list)
+    N_global = len(x_full)
 
-    # -----------------------------------------------------
-    # x periodicity only
-    # -----------------------------------------------------
+    # 3. Apply periodicity on the global coordinate set
+    x_periodic_global = x_full.copy()
+    x_periodic_global[np.abs(x_periodic_global - L_x) < 1e-10] = 0.0
 
-    x_periodic = x_dof.copy()
-
-    x_periodic[
-        np.abs(x_periodic - L_x) < 1e-10
-    ] = 0.0
-
-    # -----------------------------------------------------
-    # y is NOT periodic
-    # -----------------------------------------------------
-
-    keys = np.column_stack((
-        np.round(x_periodic, 10),
-        np.round(y_dof, 10)
-    ))
-
-    unique_keys, inverse = np.unique(
-        keys,
-        axis=0,
-        return_inverse=True
-    )
-
+    keys = np.column_stack((np.round(x_periodic_global, 10), np.round(y_full, 10)))
+    unique_keys, inverse = np.unique(keys, axis=0, return_inverse=True)
     nPeriodic = len(unique_keys)
 
-    rows = np.arange(N)
-    cols = inverse
-    data = np.ones(N)
+    # 4. Build the GLOBAL projection matrix P_global (shape: N_global x nPeriodic)
+    rows_global = np.arange(N_global)
+    cols_global = inverse
+    data_global = np.ones(N_global)
+    P_global = scipy.sparse.coo_matrix((data_global, (rows_global, cols_global)), shape=(N_global, nPeriodic)).tocsr()
 
-    P = scipy.sparse.coo_matrix(
-        (data, (rows, cols)),
-        shape=(N, nPeriodic)
-    ).tocsr()
-    
-    sysMatStream = []
-    sysMatColl = []
+    # 5. Determine which global indices belong to this local rank
+    local_sizes = MPI.COMM_WORLD.allgather(N_local)
+    start_idx = sum(local_sizes[:comm.rank])
+    end_idx = start_idx + N_local
 
-    for idx in range(Q):
+    # Extract the local slice of P for this rank
+    P_local = P_global[start_idx:end_idx, :]
 
-        # ---------------------------------------------
-        # Streaming matrix
-        # ---------------------------------------------
+    # 6. Handle lumped mass diagonal globally and slice it locally
+    lumpOp = dune.fem.operator.galerkin(1.0 * v * ufl.dx - f_trial * v * ufl.dx)
+    lumpVec = V.zero.copy()
+    lumpOp(zeroFn, lumpVec)
 
-        if idx in (0, 1, 3):
+    mass_diag_local = lumpVec.as_numpy.copy()
+    mass_diag_global = np.concatenate(MPI.COMM_WORLD.allgather(mass_diag_local))
 
-            A_stream = dune.fem.assemble(
-                bilinFormsStream[idx]
-            )
+    # Periodic lumped mass diagonal computed globally, then used locally
+    mass_diag_periodic = np.asarray(P_global.T @ mass_diag_global).ravel()
 
-        elif idx in (5, 2, 6):
+    if np.any(mass_diag_periodic <= 0):
+        raise ValueError("Periodic lumped mass contains non-positive entries")
 
-            A_stream = dune.fem.assemble(
-                [
-                    bilinFormsStream[idx]
-                ]
-            )
+    return P_local, mass_diag_local, mass_diag_periodic
 
-        elif idx in (4, 7, 8):
-
-            A_stream = dune.fem.assemble(
-                [
-                    bilinFormsStream[idx]
-                ]
-            )
-
-        # ---------------------------------------------
-        # Collision matrix
-        # ---------------------------------------------
-
-        A_coll = dune.fem.assemble(
-            bilinFormsColl[idx]
-        )
-
-        # ---------------------------------------------
-        # PERIODIC REDUCTION
-        # ---------------------------------------------
-
-        A_stream_periodic = (
-            P.T
-            @ scipy.sparse.csr_matrix(
-                A_stream.as_numpy
-            )
-            @ P
-        ).tocsc()
-
-        A_coll_periodic = (
-            P.T
-            @ scipy.sparse.csr_matrix(
-                A_coll.as_numpy
-            )
-            @ P
-        ).tocsc()
-
-        sysMatStream.append(
-            A_stream_periodic
-        )
-
-        sysMatColl.append(
-            A_coll_periodic
-        )
-
-    # =====================================================
-    # Factorizations
-    # =====================================================
-
-    # Collision matrix is identical for all directions,
-    # so one factorization is sufficient.
-    collSolver = scipy.sparse.linalg.factorized(
-        sysMatColl[0]
-    )
-
-    streamSolvers = []
-
-    for idx in range(Q):
-
-        streamSolvers.append(
-            scipy.sparse.linalg.factorized(
-                sysMatStream[idx]
-            )
-        )
-        
-    # print("coll matrix shape:", A_coll_periodic.shape)
-    # print("coll solver expected RHS:", A_coll_periodic.shape[0])
-
-        
-    return P, collSolver, streamSolvers
-
-P, collSolver, streamSolvers = build_solvers()
+P, mass_diag, mass_diag_periodic = build_solvers()
 
 bottomDoFs, topDoFs = wall_dofs()
     
@@ -679,91 +588,62 @@ for n in range(numSteps):
         b_full = rhsVecCollision[idx].as_numpy
     
         # Reduce RHS to periodic space
-        b_periodic = P.T @ b_full
+        b_periodic = comm.sum(P.T @ b_full)
     
         # Solve periodic system
-        f_star_periodic = collSolver(b_periodic)
+        f_star_periodic = b_periodic / mass_diag_periodic
     
         # Expand back to full DUNE space
-        f_star_arrays[idx][:] = P @ f_star_periodic
+        f_star_arrays[idx][:] = P @ f_star_periodic + f_n_arrays[idx][:]
     
     #print("did collision \n\n")
         
     #print("about to start streaming")
+    # Stream all populations
     for idx in range(Q):
-
-        streamingOps[idx](
-            zeroFn,
-            rhsVecStreaming[idx]
-        )
-
-        # ----------------------------------------------
-        # Full RHS
-        # ----------------------------------------------
-
+        streamingOps[idx](zeroFn, rhsVecStreaming[idx])
+    
         b_full = rhsVecStreaming[idx].as_numpy
-
-        # ----------------------------------------------
-        # Periodic reduction
-        # ----------------------------------------------
-
-        b_periodic = P.T @ b_full
-
-        # ----------------------------------------------
-        # Solve
-        # ----------------------------------------------
-
-        f_n_periodic = streamSolvers[idx](
-            b_periodic
-        )
-
-        # ----------------------------------------------
-        # Expand solution
-        # ----------------------------------------------
-
-        f_n_arrays[idx][:] = (
-            P @ f_n_periodic
-        )
+        b_periodic = comm.sum(P.T @ b_full)
+        f_n_periodic = b_periodic / mass_diag_periodic
+    
+        f_n_arrays[idx][:] = P @ f_n_periodic + f_star_arrays[idx][:]
+    
+    # Bottom wall: reflect populations into the fluid
+    for idx in (2, 5, 6):
+        f_n_arrays[idx][bottomDoFs] = (
+            f_star_arrays[opp_idx[idx]][bottomDoFs])
+    
+    # Top wall
+    for idx in (4, 7, 8):
+        f_n_arrays[idx][topDoFs] = (
+            f_star_arrays[opp_idx[idx]][topDoFs])
             
           
     #print("about to solve for phi, mu")
     b_phi_full = rhs_AC_fn.as_numpy
 
-    b_phi_periodic = P.T @ b_phi_full
+    b_phi_periodic = comm.sum(P.T @ b_phi_full)
 
-    phi_periodic = collSolver(
-        b_phi_periodic
-    )
+    phi_periodic = b_phi_periodic / mass_diag_periodic
 
-    phi_nP1.as_numpy[:] = (
-        P @ phi_periodic
-    )
+    phi_nP1.as_numpy[:] = ( P @ phi_periodic) + phi_n.as_numpy[:]
     
     b_mu_full = rhs_Mu_fn.as_numpy
 
-    b_mu_periodic = P.T @ b_mu_full
+    b_mu_periodic = comm.sum(P.T @ b_mu_full)
 
-    mu_periodic = collSolver(
-        b_mu_periodic
-    )
+    mu_periodic = b_mu_periodic / mass_diag_periodic
 
-    mu_n.as_numpy[:] = (
-        P @ mu_periodic
-    )
+    mu_n.as_numpy[:] = (P @ mu_periodic)
     
     phi_n.assign(phi_nP1)
-    
-    if n == 0:
-        print("step-0 phi change:", np.abs(phi_nP1.as_numpy - phi_n.as_numpy).max())
-    
-    phi_values = phi_n.as_numpy
-
     
     
     mass_n = dune.fem.integrate((phi_n + 1) / 2)
     
-    
-    mass_diff.assign(float(mass_n - mass_init))
+    #print("mass_n = ", mass_n)
+    mass_diff.assign( mass_n - mass_init )
         
     
     if n % 100 == 0:
