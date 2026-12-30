@@ -1,4 +1,5 @@
 import os
+import argparse
 os.environ["DUNE_LOG_LEVEL"] = "ERROR"
 from mpi4py import MPI
 import gmsh
@@ -14,23 +15,38 @@ import ufl
 from dune.alugrid import aluConformGrid
 from dune.fem.view import adaptiveLeafGridView
 
+def parse_arguments():
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument("--M_tilde", type=float, default=1.0)
+
+    return parser.parse_args()
+
+
+args = parse_arguments()
+
 #%% Physical / numerical parameters
-A = 1.5
-kappa = 0.02
+A = 0.15
+kappa = 0.002
 interfaceThickness = np.sqrt(kappa/A)
-M_tilde = 0.00001
+M_tilde = args.M_tilde
 
 rho_init = 1.0
 nu = 1/3
 c_s = np.sqrt(1/3)
 tau_1 = 0.5    # relaxation time in the phi = +1 phase (the drop, as phi_init = -tanh(x - xc))
-tau_2 = tau_1/50  
+tau_2 = tau_1/50 
+dt_fac = 0.2 
+
+
 
 # Wetting: contact angle (measured through the liquid, phi = +1)
 theta_out_deg = 90      # outside the capillary tube
 theta_tube_deg = 60     # on the inner faces of the capillary tube
 cos_theta_out = np.cos(np.radians(theta_out_deg))
 cos_theta_tube = np.cos(np.radians(theta_tube_deg))
+
+
 
 # Optional gravity acting on the liquid phase (0 = off, see note in README/answer)
 g_grav = 0.0
@@ -59,9 +75,13 @@ tube_gap = 1.5                  # inner width of the capillary
 tube_wall = 0.3                 # plate thickness
 tube_y0 = 0.6                   # bottom end of the tube (below liquid_level)
 tube_y1 = 8                   # top end of the tube (above liquid_level)
-mesh_h = 0.75                   # coarse mesh size (before adaptive refinement)
+mesh_h = 3                 # coarse mesh size (before adaptive refinement)
 
 assert tube_y0 < liquid_level < tube_y1, "tube must be partially immersed"
+
+sigma = (2*np.sqrt(2)/3)*np.sqrt(kappa*A)
+drho = sigma*abs(cos_theta_tube)/(tube_gap/2) / c_s**2
+print(f"sigma={sigma:.4f}, expected density change={drho:.3f}")
 
 #%% Prepare output
 WORKDIR = os.getcwd()
@@ -146,7 +166,7 @@ h_min = comm.min(h_min)
 h_min = h_min*(1/2**3)
 
 Tfinal = 1500
-dt = 0.01*h_min
+dt = 0.1*h_min
 dt_c = dune.ufl.Constant(dt, name="dt")
 beta_mass_diff = 0.01*dt_c
 numSteps = int(Tfinal/dt)
@@ -513,6 +533,7 @@ if comm.rank == 0:
 for n in range(numSteps):
 
     # --- force (depends only on mu_n, phi_n, unchanged until end of step)
+    zeroF.as_numpy[:] = 0.0
     F_op(zeroF, rhsF)
     Fv = F_h.as_numpy.reshape(-1, 2)
     Fv[:] = rhsF.as_numpy.reshape(-1, 2) * inv_mass[:, None]
